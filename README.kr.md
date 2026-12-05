@@ -1,4 +1,4 @@
-# Machbase MCP Server v0.8.0
+# Machbase MCP Server v0.8.1
 
 [English](README.MD) | [한국어](README.kr.md) | [日本語](README.ja.md)
 
@@ -187,6 +187,36 @@ Claude Desktop의 MCP 연결로 자연어 요청을 보내면, MCP 서버가 그
    | `MACHBASE_HOST` | Machbase Neo 호스트 | `127.0.0.1` |
    | `MACHBASE_PORT` | Machbase Neo HTTP 포트 | `5654` |
    | `MACHBASE_TOKEN` | Machbase Neo API 토큰 | (필수) |
+
+### HTTP 서버 모드 (선택)
+
+Claude Desktop은 MCP 서버를 직접 실행하므로, Claude Desktop만 쓴다면 이 절은 필요 없습니다. MCP 서버를 따로 띄워 두고 다른 MCP 클라이언트가 URL로 접속하게 할 때만 사용합니다.
+
+아래 환경변수는 `claude_desktop_config.json`이 아니라 서버를 실행하는 터미널에서 설정합니다. 위 표의 `MACHBASE_HOST`, `MACHBASE_PORT`, `MACHBASE_TOKEN`도 함께 필요합니다.
+
+| 변수 | 설명 | 기본값 |
+|------|------|--------|
+| `MCP_TRANSPORT` | `stdio`, `streamable-http`, `sse` 중 하나 | `stdio` |
+| `MCP_HOST` | MCP 서버가 접속을 받을 주소 | `127.0.0.1` |
+| `MCP_PORT` | MCP 서버가 접속을 받을 포트 | `8000` |
+
+`requirements.txt`를 설치한 Python 환경에서 실행합니다.
+
+```bash
+# macOS / Linux
+MCP_TRANSPORT=streamable-http MACHBASE_TOKEN="<발급받은 Neo API 토큰>" python Machbase.py
+```
+
+```powershell
+# Windows (PowerShell)
+$env:MCP_TRANSPORT = "streamable-http"
+$env:MACHBASE_TOKEN = "<발급받은 Neo API 토큰>"
+python Machbase.py
+```
+
+MCP 접속 주소는 `http://127.0.0.1:8000/mcp`입니다(`MCP_TRANSPORT=sse`이면 `/sse`).
+
+> **보안 주의**: HTTP 접속에는 인증이 없습니다. 접속할 수 있는 사람은 누구나 Neo 토큰 권한으로 모든 도구를 쓸 수 있고, 데이터를 바꾸거나 지우는 SQL도 실행할 수 있습니다. 기본값으로는 이 PC에서만 접속할 수 있습니다. `MCP_HOST=0.0.0.0`은 신뢰할 수 있는 네트워크에서만 설정하거나, 인증을 요구하는 프록시 뒤에 두세요.
 
 ### 사용 예시 ###
 

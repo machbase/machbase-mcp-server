@@ -1,4 +1,4 @@
-# Machbase MCP Server v0.8.0
+# Machbase MCP Server v0.8.1
 
 [English](README.MD) | [한국어](README.kr.md) | [日本語](README.ja.md)
 
@@ -187,6 +187,36 @@ For manual installation or if errors occur during the above installation process
    | `MACHBASE_HOST` | Machbase Neo host | `127.0.0.1` |
    | `MACHBASE_PORT` | Machbase Neo HTTP port | `5654` |
    | `MACHBASE_TOKEN` | Machbase Neo API token | (required) |
+
+### HTTP Server Mode (Optional)
+
+Claude Desktop starts the MCP server by itself, so you do not need this section for Claude Desktop. Use it only to run the server on its own and connect an MCP client to it by URL.
+
+Set these environment variables in the terminal that starts the server, not in `claude_desktop_config.json`. `MACHBASE_HOST`, `MACHBASE_PORT` and `MACHBASE_TOKEN` from the table above are also needed.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `MCP_TRANSPORT` | `stdio`, `streamable-http` or `sse` | `stdio` |
+| `MCP_HOST` | Address the MCP server listens on | `127.0.0.1` |
+| `MCP_PORT` | Port the MCP server listens on | `8000` |
+
+Run it with the Python environment where you installed `requirements.txt`:
+
+```bash
+# macOS / Linux
+MCP_TRANSPORT=streamable-http MACHBASE_TOKEN="<your Neo API token>" python Machbase.py
+```
+
+```powershell
+# Windows (PowerShell)
+$env:MCP_TRANSPORT = "streamable-http"
+$env:MACHBASE_TOKEN = "<your Neo API token>"
+python Machbase.py
+```
+
+The MCP endpoint is then `http://127.0.0.1:8000/mcp` (`/sse` when `MCP_TRANSPORT=sse`).
+
+> **Security**: The HTTP endpoint has no authentication. Anyone who can reach it can use every tool with your Neo token, including SQL that changes or deletes data. By default it accepts connections from this computer only. Set `MCP_HOST=0.0.0.0` only on a trusted network, or put the server behind a proxy that requires authentication.
 
 ### Usage Examples ###
 

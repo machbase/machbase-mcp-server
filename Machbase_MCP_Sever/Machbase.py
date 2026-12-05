@@ -32,8 +32,8 @@ from fastmcp import FastMCP
 # [Section 1] Configuration & Constants
 # ═══════════════════════════════════════════════════════════════
 
-VERSION = "0.8.0"
-BUILD_DATE = "2026-10-21"
+VERSION = "0.8.1"
+BUILD_DATE = "2026-12-05"
 DESCRIPTION = "Machbase Neo Unified MCP Server"
 
 # ── Server Connection ──
@@ -42,6 +42,10 @@ try:
     DEFAULT_MACHBASE_PORT = int(os.environ.get("MACHBASE_PORT") or "5654")
 except ValueError:
     raise SystemExit("MACHBASE_PORT must be an integer")
+
+# Neo target: MACHBASE_HOST/MACHBASE_PORT only
+# - MACHBASE_TOKEN is attached to every request
+# - Tools take no host/port arguments, so a model cannot redirect the token
 
 # ── Dashboard Grid Constants ──
 GRID_COLS = 36
@@ -65,11 +69,9 @@ mcp = FastMCP("Machbase Neo")
 # [Section 2] HTTP Helpers - DB API (/db/, Token Auth)
 # ═══════════════════════════════════════════════════════════════
 
-def get_machbase_url(host: Optional[str] = None, port: Optional[int] = None) -> str:
-    """Generate Machbase Neo server base URL (for /db/ endpoints)."""
-    actual_host = host or DEFAULT_MACHBASE_HOST
-    actual_port = port or DEFAULT_MACHBASE_PORT
-    return f"http://{actual_host}:{actual_port}"
+def get_machbase_url() -> str:
+    """Machbase Neo server base URL from MACHBASE_HOST/MACHBASE_PORT (for /db/ endpoints)."""
+    return f"http://{DEFAULT_MACHBASE_HOST}:{DEFAULT_MACHBASE_PORT}"
 
 
 def get_db_auth_headers() -> dict:
@@ -100,14 +102,12 @@ def validate_table_name(table_name: str) -> Tuple[bool, str]:
 # [Section 3] HTTP Helpers - File/Query API (/db/, Token Auth)
 # ═══════════════════════════════════════════════════════════════
 
-def _get_base_url(host: Optional[str] = None, port: Optional[int] = None) -> str:
-    """Generate Machbase Neo /db API base URL (for /files, /query, /tql paths)."""
-    h = host or DEFAULT_MACHBASE_HOST
-    p = port or DEFAULT_MACHBASE_PORT
-    return f"http://{h}:{p}/db"
+def _get_base_url() -> str:
+    """Machbase Neo /db API base URL (for /files, /query, /tql paths)."""
+    return f"{get_machbase_url()}/db"
 
 
-async def _get_auth_headers(host: Optional[str] = None, port: Optional[int] = None) -> dict:
+async def _get_auth_headers() -> dict:
     """Build authentication headers with the Neo API token."""
     return get_db_auth_headers()
 
@@ -115,15 +115,13 @@ async def _get_auth_headers(host: Optional[str] = None, port: Optional[int] = No
 async def _request(
     method: str,
     path: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
     json_data: Optional[dict] = None,
     params: Optional[dict] = None,
 ) -> dict:
     """Send HTTP request to Neo /db API (authenticated)."""
-    base = _get_base_url(host, port)
+    base = _get_base_url()
     url = f"{base}{path}"
-    headers = await _get_auth_headers(host, port)
+    headers = await _get_auth_headers()
     async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
         resp = await client.request(method, url, json=json_data, params=params, headers=headers)
         resp.raise_for_status()
@@ -136,8 +134,8 @@ async def _request(
 # ═══════════════════════════════════════════════════════════════
 # [Section 3-1] Table References - [DB.]OWNER.TABLE
 # ═══════════════════════════════════════════════════════════════
-# · M$SYS_TABLES는 토큰 계정이 접근 가능한 테이블만 보여줌(소유 + GRANT)
-# · 접두 없는 이름은 Neo가 접속 계정 소유로 해석 → 남의 테이블은 소유자를 붙여야 조회됨
+# - M$SYS_TABLES lists only tables the token account can access (owned + GRANT)
+# - Unqualified names resolve to the connected account; other owners' tables need OWNER.TABLE
 
 _SYSTEM_TABLE = re.compile(r'^(M\$|V\$|_)')
 _FROM_TABLE = re.compile(
@@ -161,10 +159,12 @@ def qualify_table(db: str, owner: str, table: str) -> str:
     return '.'.join(p for p in (db, owner, table) if p)
 
 
-async def _query_rows(sql: str, host: Optional[str] = None, port: Optional[int] = None) -> Tuple[list, list]:
-    """/db/query 결과 (columns, rows) — 실패 시 RuntimeError(Neo 사유) · 접속 실패·시간 초과는 httpx 예외 그대로"""
+async def _query_rows(sql: str) -> Tuple[list, list]:
+    """Run SQL via /db/query and return (columns, rows).
+    - Neo error: RuntimeError with Neo's reason
+    - Connection failure / timeout: httpx exception propagates"""
     try:
-        body = await _request("GET", "/query", host, port, params={"q": sql})
+        body = await _request("GET", "/query", params={"q": sql})
     except httpx.HTTPStatusError as e:
         try:
             reason = e.response.json().get("reason")
@@ -177,12 +177,12 @@ async def _query_rows(sql: str, host: Optional[str] = None, port: Optional[int] 
     return data.get("columns") or [], data.get("rows") or []
 
 
-async def list_accessible_tables(host: Optional[str] = None, port: Optional[int] = None) -> List[Tuple[str, str, str]]:
-    """접근 가능한 (db, owner, table) 목록 — DB·유저·테이블 순
-    · 카탈로그 JOIN이 느린 경우가 있어 유저·테이블을 따로 조회해 결합"""
-    _, user_rows = await _query_rows("SELECT USER_ID, NAME FROM M$SYS_USERS", host, port)
+async def list_accessible_tables() -> List[Tuple[str, str, str]]:
+    """Accessible (db, owner, table) list, sorted by DB, owner, table.
+    - Users and tables queried separately and joined here (catalog JOIN can be slow)"""
+    _, user_rows = await _query_rows("SELECT USER_ID, NAME FROM M$SYS_USERS")
     users = {str(r[0]): str(r[1]) for r in user_rows}
-    _, rows = await _query_rows("SELECT DATABASE_NAME, USER_ID, NAME FROM M$SYS_TABLES", host, port)
+    _, rows = await _query_rows("SELECT DATABASE_NAME, USER_ID, NAME FROM M$SYS_TABLES")
     found = set()
     for db, user_id, name in rows:
         owner = users.get(str(user_id))
@@ -191,9 +191,11 @@ async def list_accessible_tables(host: Optional[str] = None, port: Optional[int]
     return sorted(found)
 
 
-async def connected_user(host: Optional[str] = None, port: Optional[int] = None) -> str:
-    """토큰 계정 이름 — /db/token/validate(Neo 8.7.3+) · 확인 불가면 ''"""
-    key = get_machbase_url(host, port)
+async def connected_user() -> str:
+    """Token account name via /db/token/validate (Neo 8.7.3+).
+    - '' when unavailable
+    - Cached after the first successful lookup"""
+    key = get_machbase_url()
     if key in _connected_users:
         return _connected_users[key]
     if not get_db_auth_headers():
@@ -210,9 +212,9 @@ async def connected_user(host: Optional[str] = None, port: Optional[int] = None)
 
 
 def match_table(name: str, accessible: List[Tuple[str, str, str]], user: str) -> List[Tuple[str, str, str]]:
-    """이름 → 접근 가능한 후보 목록 — 하나로 좁혀지면 길이 1
-    · 'X.T'의 X는 유저 우선, 맞는 유저가 없으면 DB 이름으로 판별
-    · 후보가 여럿이면 접속 계정 소유 하나만 남김"""
+    """Accessible tables matching a name; a one-element list means resolved.
+    - 'X.T': X matched as owner first, then as DB name
+    - Several matches: narrowed to the one owned by the connected account, if unique"""
     db, owner, table = parse_table_ref(name)
     cands = [a for a in accessible if a[2] == table]
     if db:
@@ -233,11 +235,12 @@ def ambiguous_table_message(pool: List[Tuple[str, str, str]]) -> str:
     return f"{pool[0][2]} is ambiguous — candidates: {names} — ask the user which one instead of picking one."
 
 
-async def prepare_sql(sql: str, host: Optional[str] = None, port: Optional[int] = None) -> Tuple[str, str]:
-    """SQL/TQL의 FROM·JOIN 테이블 이름을 DB.OWNER.TABLE로 정규화 → (sql, 오류 문구)
-    · 문자열 리터럴 안·시스템 테이블·이미 DB.OWNER.TABLE인 이름은 제외
-    · 목록에 없는 이름(CTE·별칭·컬럼 등)과 계정을 모르는 상태의 모호한 이름은 그대로 — Neo 판단에 맡김
-    · 카탈로그 조회 실패 시 원문 그대로"""
+async def prepare_sql(sql: str) -> Tuple[str, str]:
+    """Qualify FROM/JOIN table names in SQL/TQL as DB.OWNER.TABLE; returns (sql, error message).
+    - Skipped: names inside string literals, system tables, names already DB.OWNER.TABLE
+    - Unchanged: unknown names (CTEs, aliases, columns), ambiguous names while the account is unknown
+    - Ambiguous name with a known account: error message asking the user to choose
+    - Catalog lookup failure: SQL returned unchanged"""
     text = str(sql or '')
     strings = [(m.start(), m.end()) for m in re.finditer(r"'[^']*'", text)]
     targets = [
@@ -249,11 +252,11 @@ async def prepare_sql(sql: str, host: Optional[str] = None, port: Optional[int] 
     if not targets:
         return text, ''
     try:
-        accessible = await list_accessible_tables(host, port)
+        accessible = await list_accessible_tables()
     except Exception as e:
-        logger.warning(f"[Access] 카탈로그 조회 실패 — 테이블명 정규화 생략: {e}")
+        logger.warning(f"[Access] Catalog lookup failed, table names left unqualified: {e}")
         return text, ''
-    user = await connected_user(host, port)
+    user = await connected_user()
     edits, changes = [], []
     for m in targets:
         pool = match_table(m.group(3), accessible, user)
@@ -267,7 +270,7 @@ async def prepare_sql(sql: str, host: Optional[str] = None, port: Optional[int] 
     for start, end, full in reversed(edits):
         text = text[:start] + full + text[end:]
     if changes:
-        logger.info(f"[Access] 테이블명 정규화: {', '.join(changes)}")
+        logger.info(f"[Access] Table names qualified: {', '.join(changes)}")
     return text, ''
 
 
@@ -291,18 +294,16 @@ def _build_folder_api_path(parent_path: str) -> str:
 async def _create_single_folder(
     folder_name: str,
     parent_api_path: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> dict:
     """Create a single folder via Neo file API.
 
     Returns:
         {"success": True/False, "reason": str, "already_exists": bool}
     """
-    base = _get_base_url(host, port)
+    base = _get_base_url()
     encoded_name = quote(folder_name, safe="")
     url = f"{base}{parent_api_path}{encoded_name}/"
-    headers = await _get_auth_headers(host, port)
+    headers = await _get_auth_headers()
 
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
@@ -334,13 +335,11 @@ async def _create_single_folder(
 
 async def _verify_folder_exists(
     folder_path: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> bool:
     """Verify a folder actually exists by listing it."""
-    base = _get_base_url(host, port)
+    base = _get_base_url()
     url = f"{base}/files/{folder_path}"
-    headers = await _get_auth_headers(host, port)
+    headers = await _get_auth_headers()
 
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
@@ -355,13 +354,11 @@ async def _verify_folder_exists(
 
 async def _file_exists(
     filepath: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> bool:
     """Check if a specific file exists by trying to GET it."""
-    base = _get_base_url(host, port)
+    base = _get_base_url()
     url = f"{base}/files/{filepath}"
-    headers = await _get_auth_headers(host, port)
+    headers = await _get_auth_headers()
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
             resp = await client.get(url, headers=headers)
@@ -381,12 +378,10 @@ async def _file_exists(
 
 async def _get_unique_filename(
     filename: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Check if filename exists; if so, append _v2, _v3, etc."""
     # If no conflict, return original
-    if not await _file_exists(filename, host, port):
+    if not await _file_exists(filename):
         return filename
 
     # Split folder and base
@@ -406,7 +401,7 @@ async def _get_unique_filename(
     while counter <= 100:
         new_name = f"{name_part}_v{counter}.{ext}" if ext else f"{name_part}_v{counter}"
         candidate = f"{folder}/{new_name}" if folder else new_name
-        if not await _file_exists(candidate, host, port):
+        if not await _file_exists(candidate):
             return candidate
         counter += 1
 
@@ -496,9 +491,9 @@ _CHART_TYPE_DEFAULTS = {
 }
 
 
-def _get_dashboard_url(filename: str, host: Optional[str] = None, port: Optional[int] = None) -> str:
+def _get_dashboard_url(filename: str) -> str:
     """Generate Neo Web UI URL for a dashboard."""
-    base = get_machbase_url(host, port)
+    base = get_machbase_url()
     name = filename[:-4] if filename.endswith(".dsh") else filename
     return f"{base}/web/ui/board/{name}"
 
@@ -980,16 +975,13 @@ document_extractor = DocumentContentExtractor()
 # └─────────────────────────────────────────────────────────────┘
 
 @mcp.tool()
-async def list_tables(
-    host: Optional[str] = None,
-    port: Optional[int] = None
-) -> str:
+async def list_tables() -> str:
     """Query available table list in Machbase Neo as fully qualified names (DATABASE.OWNER.TABLE).
     Use the names exactly as listed in SQL/TQL — an unqualified name resolves to the connected account and fails for tables owned by others."""
-    machbase_url = get_machbase_url(host, port)
+    machbase_url = get_machbase_url()
 
     try:
-        accessible = await list_accessible_tables(host, port)
+        accessible = await list_accessible_tables()
         if not accessible:
             return "No tables found."
         table_list = "\n".join(f"• {qualify_table(*t)}" for t in accessible)
@@ -1009,8 +1001,6 @@ async def list_tables(
 @mcp.tool()
 async def list_table_tags(
     table_name: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None
 ) -> str:
     """Get tag list from a specific table in Machbase Neo.
     Accepts an owner-qualified name (e.g. SYS.TABLE or MACHBASEDB.SYS.TABLE) as listed by list_tables."""
@@ -1024,11 +1014,11 @@ async def list_table_tags(
         logger.warning(f"Invalid table name detected: '{table_name}'")
         return f"Invalid table name: {error_msg}"
 
-    machbase_url = get_machbase_url(host, port)
+    machbase_url = get_machbase_url()
 
     try:
-        accessible = await list_accessible_tables(host, port)
-        pool = match_table(table_name, accessible, await connected_user(host, port))
+        accessible = await list_accessible_tables()
+        pool = match_table(table_name, accessible, await connected_user())
         if not pool:
             return f"Table '{table_name}' does not exist or no permission."
         if len(pool) > 1:
@@ -1037,16 +1027,16 @@ async def list_table_tags(
         qualified = qualify_table(db, owner, table)
         prefix = qualify_table(db, owner, '')
 
-        # 메타 테이블 우선 · 조회 실패 시 통계 뷰(데이터 있는 태그만)
+        # Tag source: _<TABLE>_META first; on failure, V$<TABLE>_STAT (tags with data only)
         source_note = ""
         try:
-            columns, rows = await _query_rows(f"SELECT * FROM {prefix}._{table}_META", host, port)
+            columns, rows = await _query_rows(f"SELECT * FROM {prefix}._{table}_META")
             ci = 0
             while ci < len(columns) - 1 and str(columns[ci]).upper() == "_ID":
                 ci += 1
         except Exception as meta_error:
             try:
-                columns, rows = await _query_rows(f"SELECT NAME FROM {prefix}.V${table}_STAT", host, port)
+                columns, rows = await _query_rows(f"SELECT NAME FROM {prefix}.V${table}_STAT")
                 ci = 0
                 source_note = "\n(Meta table not accessible — tags from the stat view, only tags with data)"
             except Exception:
@@ -1078,8 +1068,6 @@ async def execute_sql_query(
     timeformat: str = "default",
     timezone: str = "Local",
     transpose: bool = False,
-    host: Optional[str] = None,
-    port: Optional[int] = None
 ) -> str:
     """
         Execute SQL query directly.
@@ -1165,9 +1153,9 @@ async def execute_sql_query(
             f"Use execute_tql_script() to run TQL scripts."
         )
 
-    machbase_url = get_machbase_url(host, port)
+    machbase_url = get_machbase_url()
 
-    sql_query, access_error = await prepare_sql(sql_query, host, port)
+    sql_query, access_error = await prepare_sql(sql_query)
     if access_error:
         return f"SQL query execution failed: {access_error}\nServer: {machbase_url}"
 
@@ -1190,13 +1178,13 @@ async def execute_sql_query(
             )
 
         if response.status_code == 200:
-            # 성공 판정은 Neo 응답의 success 기준 — 결과 행 유무와 무관
+            # Success decided by Neo's "success" field, not by row count
             payload = response.json()
             if payload.get("success") is not True:
                 return f"SQL query execution failed: {payload.get('reason', 'unknown')}\nServer: {machbase_url}"
             data = payload.get("data") or {}
             if not data.get("columns"):
-                # 결과 열 없는 문장(CREATE/INSERT/DROP 등) — 재실행 없이 성공 반환
+                # No result columns (CREATE/INSERT/DROP, etc.): success, no re-run
                 return f"SQL statement execution success: {payload.get('reason', 'success')}\nServer: {machbase_url}"
             columns = data["columns"]
             rows = data.get("rows")
@@ -1250,8 +1238,6 @@ async def execute_sql_query(
 @mcp.tool()
 async def execute_tql_script(
     tql_content: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
     timeout_seconds: int = 60
 
 ) -> str:
@@ -1458,7 +1444,7 @@ async def execute_tql_script(
     if not tql_content or not tql_content.strip():
         return "ERROR: Please provide TQL script content to execute."
 
-    machbase_url = get_machbase_url(host, port)
+    machbase_url = get_machbase_url()
     execution_id = str(uuid.uuid4())[:8]
 
     # Syntax validation: column() must have single argument only
@@ -1545,7 +1531,7 @@ async def execute_tql_script(
             "SCRIPT() must be used in a separate pipeline, not directly after HTTP().\n"
         )
 
-    tql_content, access_error = await prepare_sql(tql_content, host, port)
+    tql_content, access_error = await prepare_sql(tql_content)
     if access_error:
         return (
             f"FAILURE: {access_error} (ID: {execution_id})\n"
@@ -1556,7 +1542,7 @@ async def execute_tql_script(
     # ── CHART pre-validation: auto-call validate_chart_tql for CHART() scripts ──
     if re.search(r'CHART\s*\(', tql_content, re.IGNORECASE):
         try:
-            chart_report = await validate_chart_tql.fn(tql_content, auto_fix=True, host=host, port=port)
+            chart_report = await validate_chart_tql.fn(tql_content, auto_fix=True)
             if "STATUS: NO_DATA" in chart_report:
                 return (
                     f"FAILURE: Chart validation failed - query returns no data (ID: {execution_id})\n"
@@ -1617,7 +1603,7 @@ async def execute_tql_script(
                     result += f"```tql\n{tql_content}\n```"
                     return result
 
-                # SQL 실행 오류도 HTTP 200 + {"success": false, "reason": ...}로 응답
+                # Neo reports SQL errors as HTTP 200 + {"success": false, "reason": ...}
                 content_type = response.headers.get("content-type", "")
                 body = None
                 if "application/json" in content_type:
@@ -1720,8 +1706,6 @@ async def validate_chart_tql(
     tql_script: str,
     auto_fix: bool = True,
     add_validation_script: bool = False,
-    host: Optional[str] = None,
-    port: Optional[int] = None
 ) -> str:
     """
     Validate TQL chart script for data existence and column reference errors.
@@ -1756,16 +1740,14 @@ async def validate_chart_tql(
         tql_script: TQL script containing CHART() function
         auto_fix: Automatically fix invalid column references
         add_validation_script: Add runtime validation code
-        host: Machbase server host
-        port: Machbase server port
 
     Returns:
         Validation report with optional fixed TQL code
     """
 
-    machbase_url = get_machbase_url(host, port)
+    machbase_url = get_machbase_url()
 
-    tql_script, access_error = await prepare_sql(tql_script, host, port)
+    tql_script, access_error = await prepare_sql(tql_script)
     if access_error:
         return f"=== TQL CHART VALIDATION REPORT ===\n\nSTATUS: ERROR\nREASON: {access_error}"
 
@@ -1970,14 +1952,14 @@ async def validate_chart_tql(
         if negative_refs:
             for neg_col in negative_refs:
                 pattern = rf'column\s*\(\s*{neg_col}\s*\)'
-                replacement = f'column(0) /* 수정 전 인덱스: {neg_col} */'
+                replacement = f'column(0) /* original index: {neg_col} */'
                 fixed_tql = re.sub(pattern, replacement, fixed_tql)
 
         if invalid_columns:
             for invalid_col in sorted(invalid_columns, reverse=True):
                 valid_col = min(invalid_col, col_count - 1)
                 pattern = rf'column\s*\(\s*{invalid_col}\s*\)'
-                replacement = f'column({valid_col}) /* 수정 전 인덱스: {invalid_col} */'
+                replacement = f'column({valid_col}) /* original index: {invalid_col} */'
                 fixed_tql = re.sub(pattern, replacement, fixed_tql)
 
         if is_empty:
@@ -2026,8 +2008,6 @@ SCRIPT({{
 async def create_folder(
     folder_name: str,
     parent: str = "",
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Create a folder in Machbase Neo file system.
 
@@ -2042,7 +2022,7 @@ async def create_folder(
     full_path = f"{parent_path}/{folder_name}" if parent_path else folder_name
     parent_api_path = _build_folder_api_path(parent_path)
 
-    result = await _create_single_folder(folder_name, parent_api_path, host, port)
+    result = await _create_single_folder(folder_name, parent_api_path)
 
     if not result["success"]:
         return json.dumps(
@@ -2050,7 +2030,7 @@ async def create_folder(
             indent=2, ensure_ascii=False,
         )
 
-    exists = await _verify_folder_exists(full_path, host, port)
+    exists = await _verify_folder_exists(full_path)
 
     if exists:
         if result["already_exists"]:
@@ -2078,8 +2058,6 @@ async def create_folder(
 @mcp.tool()
 async def list_files(
     path: str = "/",
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """List files and folders in Machbase Neo file system.
 
@@ -2089,7 +2067,7 @@ async def list_files(
     clean_path = path.strip("/")
     api_path = f"/files/{clean_path}" if clean_path else "/files/"
     try:
-        result = await _request("GET", api_path, host, port)
+        result = await _request("GET", api_path)
         return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error listing files: {e}"
@@ -2098,8 +2076,6 @@ async def list_files(
 @mcp.tool()
 async def delete_file(
     filename: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Delete a file or empty folder from Machbase Neo file system.
 
@@ -2118,7 +2094,7 @@ async def delete_file(
     clean = filename.strip("/")
 
     try:
-        await _request("DELETE", f"/files/{clean}", host, port)
+        await _request("DELETE", f"/files/{clean}")
         return json.dumps(
             {"status": "success", "message": f"'{clean}' deleted."},
             indent=2, ensure_ascii=False,
@@ -2134,8 +2110,6 @@ async def delete_file(
 async def save_tql_file(
     filename: str,
     tql_content: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Save a TQL or SQL script file to Machbase Neo.
 
@@ -2183,7 +2157,7 @@ async def save_tql_file(
         )
 
     if filename.endswith((".tql", ".sql")):
-        tql_content, access_error = await prepare_sql(tql_content, host, port)
+        tql_content, access_error = await prepare_sql(tql_content)
         if access_error:
             return json.dumps(
                 {"status": "validation_failed", "message": f"{access_error}. File NOT saved."},
@@ -2192,9 +2166,9 @@ async def save_tql_file(
 
     # ── Validation: execute before saving ──
     if filename.endswith(".tql"):
-        base = _get_base_url(host, port)
+        base = _get_base_url()
         validate_url = f"{base}/tql"
-        validate_headers = await _get_auth_headers(host, port)
+        validate_headers = await _get_auth_headers()
         validate_headers["Content-Type"] = "text/plain"
 
         try:
@@ -2226,7 +2200,7 @@ async def save_tql_file(
                         },
                         indent=2, ensure_ascii=False,
                     )
-                # ── JSON success:false 선체크 (키워드 무관하게) ──
+                # ── JSON success:false check first (regardless of keywords) ──
                 try:
                     err_body = resp.json()
                     if isinstance(err_body, dict) and err_body.get("success") is False:
@@ -2242,7 +2216,7 @@ async def save_tql_file(
                 except (json.JSONDecodeError, ValueError):
                     pass
 
-                # ── 키워드 fallback (mach-err 포함) ──
+                # ── Keyword fallback (incl. mach-err) ──
                 resp_lower = resp_text.lower()
                 if any(kw in resp_lower for kw in ["error", "fail", "invalid", "not found", "no table", "mach-err"]):
                     return json.dumps(
@@ -2254,7 +2228,7 @@ async def save_tql_file(
                         indent=2, ensure_ascii=False,
                     )
 
-                # ── CHART TQL: SQL 직접 실행으로 이중 검증 ──
+                # ── CHART TQL: double-check by running its SQL directly ──
                 if re.search(r'CHART\s*\(', tql_content, re.IGNORECASE):
                     sql_match = re.search(r'SQL\s*\(\s*`([^`]+)`', tql_content, re.IGNORECASE | re.DOTALL)
                     if not sql_match:
@@ -2264,7 +2238,7 @@ async def save_tql_file(
                         if 'LIMIT' not in test_sql.upper():
                             test_sql += " LIMIT 1"
                         try:
-                            db_base = get_machbase_url(host, port)
+                            db_base = get_machbase_url()
                             params = urlencode({"q": test_sql, "format": "json"})
                             async with httpx.AsyncClient(timeout=30) as sql_client:
                                 sql_resp = await sql_client.get(f"{db_base}/db/query?{params}", headers=get_db_auth_headers())
@@ -2320,7 +2294,7 @@ async def save_tql_file(
         # ── CHART validation: use validate_chart_tql for CHART() scripts ──
         if re.search(r'CHART\s*\(', tql_content, re.IGNORECASE):
             try:
-                chart_report = await validate_chart_tql.fn(tql_content, auto_fix=True, host=host, port=port)
+                chart_report = await validate_chart_tql.fn(tql_content, auto_fix=True)
                 if "STATUS: NO_DATA" in chart_report:
                     return json.dumps(
                         {
@@ -2358,17 +2332,19 @@ async def save_tql_file(
                 try:
                     chart_resp = resp.json()
                     js_assets = chart_resp.get("jsCodeAssets", [])
-                    if js_assets and chart_resp.get("chartID"):
-                        js_url = f"{get_machbase_url(host, port)}{js_assets[0]}"
+                    js_path = js_assets[0] if js_assets else None
+                    # Path from the response appended only if it starts with '/' (e.g. '@other-host' would change the host)
+                    if isinstance(js_path, str) and js_path.startswith("/") and chart_resp.get("chartID"):
+                        js_url = f"{get_machbase_url()}{js_path}"
                         async with httpx.AsyncClient(timeout=15) as js_client:
                             js_resp = await js_client.get(js_url, headers=validate_headers)
                             if js_resp.status_code == 200:
                                 js_content = js_resp.text
 
-                                # 숫자 목록 — ns 시간 변환 누락 감지용 · 데이터 유무는 위 SQL 실행 결과로 판단
+                                # Numbers in the chart JS: for the ns time check below (data presence comes from the SQL run above)
                                 numbers = re.findall(r'[-+]?\d+\.?\d*(?:e[-+]?\d+)?', js_content)
 
-                                # undefined/NaN 감지
+                                # Detect undefined/NaN
                                 if 'undefined' in js_content or 'NaN' in js_content.replace('name', '').replace('Name', ''):
                                     return json.dumps(
                                         {
@@ -2378,7 +2354,7 @@ async def save_tql_file(
                                         indent=2, ensure_ascii=False,
                                     )
 
-                                # ns→KST 시간 변환 누락 감지
+                                # Detect missing ns → KST time conversion
                                 if '"time"' in js_content or "'time'" in js_content:
                                     large_nums = [float(n) for n in numbers if float(n) > 1e15]
                                     if large_nums:
@@ -2399,8 +2375,8 @@ async def save_tql_file(
     elif filename.endswith(".sql"):
         sql_statements = [s.strip() for s in tql_content.split(";") if s.strip()]
         if sql_statements:
-            base = _get_base_url(host, port)
-            validate_headers = await _get_auth_headers(host, port)
+            base = _get_base_url()
+            validate_headers = await _get_auth_headers()
             errors = []
             for i, sql in enumerate(sql_statements):
                 lines = [l for l in sql.split("\n") if l.strip() and not l.strip().startswith("--")]
@@ -2438,12 +2414,12 @@ async def save_tql_file(
             expected_path = f"{current_path}/{folder}" if current_path else folder
 
             # Skip creation if folder already exists
-            if await _verify_folder_exists(expected_path, host, port):
+            if await _verify_folder_exists(expected_path):
                 current_path = expected_path
                 continue
 
             parent_api_path = _build_folder_api_path(current_path)
-            result = await _create_single_folder(folder, parent_api_path, host, port)
+            result = await _create_single_folder(folder, parent_api_path)
 
             if not result["success"]:
                 return json.dumps(
@@ -2457,13 +2433,13 @@ async def save_tql_file(
             current_path = expected_path
 
     # ── Check for duplicate filename ──
-    filename = await _get_unique_filename(filename, host, port)
+    filename = await _get_unique_filename(filename)
 
     # ── Save file ──
-    base = _get_base_url(host, port)
+    base = _get_base_url()
     url = f"{base}/files/{filename}"
 
-    headers = await _get_auth_headers(host, port)
+    headers = await _get_auth_headers()
     headers["Content-Type"] = "text/plain"
 
     try:
@@ -2489,22 +2465,19 @@ async def save_tql_file(
 # └─────────────────────────────────────────────────────────────┘
 
 @mcp.tool()
-async def list_dashboards(
-    host: Optional[str] = None,
-    port: Optional[int] = None,
-) -> str:
+async def list_dashboards() -> str:
     """List all dashboards in Machbase Neo Web UI.
 
     Returns a list of existing dashboard (.dsh) files.
     """
     try:
-        # 하위 폴더까지 실제 .dsh 파일 조회 — 대시보드는 폴더 안에 저장됨
+        # Walk subfolders for .dsh files (dashboards are saved inside folders)
         pending = [""]
         dashboards = []
         while pending:
             folder = pending.pop()
             path = f"/files/{folder}" if folder else "/files/"
-            result = await _request("GET", path, host, port)
+            result = await _request("GET", path)
             if result.get("success") is not True:
                 raise RuntimeError(result.get("reason", "File listing failed"))
             for child in result.get("data", {}).get("children", []):
@@ -2525,8 +2498,6 @@ async def list_dashboards(
 @mcp.tool()
 async def get_dashboard(
     filename: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Get a dashboard's full configuration.
 
@@ -2536,7 +2507,7 @@ async def get_dashboard(
     if not filename.endswith(".dsh"):
         filename += ".dsh"
     try:
-        result = await _request("GET", f"/files/{filename}", host, port)
+        result = await _request("GET", f"/files/{filename}")
         return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error getting dashboard: {e}"
@@ -2548,8 +2519,6 @@ async def create_dashboard(
     title: str = "New dashboard",
     time_start: str = "now-1h",
     time_end: str = "now",
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Create a new empty dashboard in Machbase Neo Web UI.
 
@@ -2588,12 +2557,12 @@ async def create_dashboard(
     for folder in parts[:-1]:
         expected_path = f"{current_path}/{folder}" if current_path else folder
 
-        if await _verify_folder_exists(expected_path, host, port):
+        if await _verify_folder_exists(expected_path):
             current_path = expected_path
             continue
 
         parent_api_path = _build_folder_api_path(current_path)
-        result = await _create_single_folder(folder, parent_api_path, host, port)
+        result = await _create_single_folder(folder, parent_api_path)
 
         if not result["success"]:
             return json.dumps(
@@ -2607,7 +2576,7 @@ async def create_dashboard(
         current_path = expected_path
 
     # ── Check for duplicate filename ──
-    filename = await _get_unique_filename(filename, host, port)
+    filename = await _get_unique_filename(filename)
 
     # Extract path and name for share link support
     if "/" in filename:
@@ -2621,22 +2590,22 @@ async def create_dashboard(
     dashboard = _make_empty_dashboard(title, time_start, time_end, dsh_path=dsh_path, dsh_name=dsh_name)
 
     try:
-        result = await _request("POST", f"/files/{filename}", host, port, json_data=dashboard)
+        result = await _request("POST", f"/files/{filename}", json_data=dashboard)
         return json.dumps(
-            {"status": "success", "message": f"Dashboard '{title}' created as {filename}", "url": _get_dashboard_url(filename, host, port), "data": result},
+            {"status": "success", "message": f"Dashboard '{title}' created as {filename}", "url": _get_dashboard_url(filename), "data": result},
             indent=2, ensure_ascii=False,
         )
     except Exception as e:
         return f"Error creating dashboard: {e}"
 
 
-async def _fill_table_info(panel: dict, table: str, host, port):
+async def _fill_table_info(panel: dict, table: str):
     """Fill tableInfo in panel's blockList by querying column metadata."""
     if not table or not panel.get("blockList"):
         return
     try:
         col_resp = await _request(
-            "GET", "/query", host, port,
+            "GET", "/query",
             params={"q": f"SELECT * FROM {table} LIMIT 0"},
         )
         if col_resp.get("data", {}).get("columns"):
@@ -2662,8 +2631,6 @@ async def create_dashboard_with_charts(
     time_start: str = "now-1h",
     time_end: str = "now",
     charts: str = "[]",
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Create a dashboard with multiple chart panels in a single call.
 
@@ -2719,11 +2686,11 @@ async def create_dashboard_with_charts(
     current_path = ""
     for folder in parts[:-1]:
         expected_path = f"{current_path}/{folder}" if current_path else folder
-        if await _verify_folder_exists(expected_path, host, port):
+        if await _verify_folder_exists(expected_path):
             current_path = expected_path
             continue
         parent_api_path = _build_folder_api_path(current_path)
-        result = await _create_single_folder(folder, parent_api_path, host, port)
+        result = await _create_single_folder(folder, parent_api_path)
         if not result["success"]:
             return json.dumps(
                 {"status": "error", "message": f"Failed to create folder '{expected_path}': {result['reason']}"},
@@ -2732,7 +2699,7 @@ async def create_dashboard_with_charts(
         current_path = expected_path
 
     # ── Check for duplicate filename ──
-    filename = await _get_unique_filename(filename, host, port)
+    filename = await _get_unique_filename(filename)
 
     # ── Build dashboard with path/name for share links ──
     if "/" in filename:
@@ -2774,7 +2741,7 @@ async def create_dashboard_with_charts(
 
         # Fill tableInfo
         tbl = chart_def.get("table", "")
-        await _fill_table_info(panel, tbl, host, port)
+        await _fill_table_info(panel, tbl)
 
         panels.append(panel)
 
@@ -2782,12 +2749,12 @@ async def create_dashboard_with_charts(
 
     # ── Save ──
     try:
-        await _request("POST", f"/files/{filename}", host, port, json_data=dashboard)
+        await _request("POST", f"/files/{filename}", json_data=dashboard)
         return json.dumps(
             {
                 "status": "success",
                 "message": f"Dashboard '{title}' created with {len(panels)} chart(s) as {filename}",
-                "url": _get_dashboard_url(filename, host, port),
+                "url": _get_dashboard_url(filename),
                 "filename": filename,
                 "panel_count": len(panels),
             },
@@ -2815,8 +2782,6 @@ async def add_chart_to_dashboard(
     smooth: bool = False,
     area_style: bool = False,
     is_stack: bool = False,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Add a chart panel to an existing dashboard.
 
@@ -2855,7 +2820,7 @@ async def add_chart_to_dashboard(
         filename += ".dsh"
 
     try:
-        dashboard_data = await _request("GET", f"/files/{filename}", host, port)
+        dashboard_data = await _request("GET", f"/files/{filename}")
     except Exception as e:
         return f"Error: Dashboard '{filename}' not found. Create it first with create_dashboard. ({e})"
 
@@ -2875,7 +2840,7 @@ async def add_chart_to_dashboard(
         smooth=smooth, area_style=area_style, is_stack=is_stack,
     )
 
-    await _fill_table_info(panel, table, host, port)
+    await _fill_table_info(panel, table)
 
     if "dashboard" not in dashboard_data:
         dashboard_data["dashboard"] = {
@@ -2886,14 +2851,14 @@ async def add_chart_to_dashboard(
 
     dashboard_data["dashboard"]["panels"].append(panel)
 
-    result = await _request("POST", f"/files/{filename}", host, port, json_data=dashboard_data)
+    result = await _request("POST", f"/files/{filename}", json_data=dashboard_data)
 
     panel_count = len(dashboard_data["dashboard"]["panels"])
     return json.dumps(
         {
             "status": "success",
             "message": f"Chart '{chart_title}' ({chart_type}) added to {filename}. Total panels: {panel_count}",
-            "url": _get_dashboard_url(filename, host, port),
+            "url": _get_dashboard_url(filename),
             "panel_id": panel["id"],
             "position": {"x": panel["x"], "y": panel["y"], "w": panel["w"], "h": panel["h"]},
         },
@@ -2906,8 +2871,6 @@ async def remove_chart_from_dashboard(
     filename: str,
     panel_id: Optional[str] = None,
     panel_title: Optional[str] = None,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Remove a chart panel from a dashboard.
 
@@ -2925,7 +2888,7 @@ async def remove_chart_from_dashboard(
         return "Error: Provide either panel_id or panel_title"
 
     try:
-        dashboard_data = await _request("GET", f"/files/{filename}", host, port)
+        dashboard_data = await _request("GET", f"/files/{filename}")
     except Exception as e:
         return f"Error: Dashboard not found ({e})"
 
@@ -2950,7 +2913,7 @@ async def remove_chart_from_dashboard(
     if removed == 0:
         return "No matching panel found to remove."
 
-    await _request("POST", f"/files/{filename}", host, port, json_data=dashboard_data)
+    await _request("POST", f"/files/{filename}", json_data=dashboard_data)
 
     return json.dumps(
         {"status": "success", "message": f"Removed {removed} panel(s). Remaining: {len(panels)}"},
@@ -2973,8 +2936,6 @@ async def update_chart_in_dashboard(
     y: int = -1,
     w: int = -1,
     h: int = -1,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Update an existing chart panel in a dashboard.
 
@@ -3003,7 +2964,7 @@ async def update_chart_in_dashboard(
         return "Error: Provide either panel_id or panel_title to identify the panel."
 
     try:
-        dashboard_data = await _request("GET", f"/files/{filename}", host, port)
+        dashboard_data = await _request("GET", f"/files/{filename}")
     except Exception as e:
         return f"Error: Dashboard not found ({e})"
 
@@ -3076,7 +3037,7 @@ async def update_chart_in_dashboard(
             # Fill tableInfo
             try:
                 col_resp = await _request(
-                    "GET", "/query", host, port,
+                    "GET", "/query",
                     params={"q": f"SELECT * FROM {tbl} LIMIT 0"},
                 )
                 if col_resp.get("data", {}).get("columns"):
@@ -3098,7 +3059,7 @@ async def update_chart_in_dashboard(
 
     # Save updated dashboard
     try:
-        await _request("POST", f"/files/{filename}", host, port, json_data=dashboard_data)
+        await _request("POST", f"/files/{filename}", json_data=dashboard_data)
         return json.dumps(
             {"status": "success", "message": f"Panel '{target['title']}' updated in {filename}", "panel_id": target["id"]},
             indent=2, ensure_ascii=False,
@@ -3110,8 +3071,6 @@ async def update_chart_in_dashboard(
 @mcp.tool()
 async def delete_dashboard(
     filename: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Delete a dashboard file from Machbase Neo.
 
@@ -3122,7 +3081,7 @@ async def delete_dashboard(
         filename += ".dsh"
 
     try:
-        result = await _request("DELETE", f"/files/{filename}", host, port)
+        result = await _request("DELETE", f"/files/{filename}")
         return json.dumps(
             {"status": "success", "message": f"Dashboard '{filename}' deleted"},
             indent=2, ensure_ascii=False,
@@ -3137,8 +3096,6 @@ async def update_dashboard_time_range(
     time_start: str = "now-1h",
     time_end: str = "now",
     refresh: str = "Off",
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Update the time range of a dashboard.
 
@@ -3152,7 +3109,7 @@ async def update_dashboard_time_range(
         filename += ".dsh"
 
     try:
-        dashboard_data = await _request("GET", f"/files/{filename}", host, port)
+        dashboard_data = await _request("GET", f"/files/{filename}")
     except Exception as e:
         return f"Error: Dashboard not found ({e})"
 
@@ -3162,7 +3119,7 @@ async def update_dashboard_time_range(
         "refresh": refresh,
     }
 
-    await _request("POST", f"/files/{filename}", host, port, json_data=dashboard_data)
+    await _request("POST", f"/files/{filename}", json_data=dashboard_data)
 
     return json.dumps(
         {"status": "success", "message": f"Time range updated to {time_start} ~ {time_end} (refresh: {refresh})"},
@@ -3173,8 +3130,6 @@ async def update_dashboard_time_range(
 @mcp.tool()
 async def preview_dashboard(
     filename: str,
-    host: Optional[str] = None,
-    port: Optional[int] = None,
 ) -> str:
     """Get a dashboard preview: summary info and direct Neo Web UI link.
 
@@ -3188,7 +3143,7 @@ async def preview_dashboard(
         filename += ".dsh"
 
     try:
-        dashboard_data = await _request("GET", f"/files/{filename}", host, port)
+        dashboard_data = await _request("GET", f"/files/{filename}")
     except Exception as e:
         return json.dumps(
             {"status": "error", "message": f"Dashboard '{filename}' not found. ({e})"},
@@ -3209,7 +3164,7 @@ async def preview_dashboard(
             "size": f"{p.get('w', 0)}x{p.get('h', 0)}",
         })
 
-    url = _get_dashboard_url(filename, host, port)
+    url = _get_dashboard_url(filename)
 
     return json.dumps(
         {
@@ -3629,7 +3584,10 @@ if __name__ == "__main__":
     if transport == "stdio":
         mcp.run(transport="stdio")
     else:
-        host = os.environ.get("MCP_HOST", "0.0.0.0")
+        # MCP endpoint has no authentication
+        # - Default: loopback only
+        # - Other machines: set MCP_HOST explicitly (e.g. 0.0.0.0)
+        host = os.environ.get("MCP_HOST", "127.0.0.1")
         try:
             port = int(os.environ.get("MCP_PORT", "8000"))
             if not 1 <= port <= 65535:

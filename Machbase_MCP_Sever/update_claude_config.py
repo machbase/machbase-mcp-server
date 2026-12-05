@@ -1,6 +1,8 @@
-"""claude_desktop_config.json에 machbase MCP 서버 등록 — 다른 서버·설정은 유지
+"""Register the machbase MCP server in claude_desktop_config.json.
+- Other MCP servers and settings are kept
+- Existing host, port and token are kept
 
-usage: python update_claude_config.py <config.json> <python 경로> <Machbase.py 경로>
+usage: python update_claude_config.py <config.json> <python path> <Machbase.py path>
 """
 import json
 import shutil
@@ -31,7 +33,8 @@ def main() -> int:
     servers = config.setdefault("mcpServers", {})
     previous = servers.get("machbase") if isinstance(servers.get("machbase"), dict) else {}
     env = dict(previous.get("env") or {})
-    # 계정 로그인 방식 설정 제거 · 기존 접속 정보와 토큰은 유지
+    # - MACHBASE_USER/MACHBASE_PASSWORD: unused (token auth), removed
+    # - Existing host, port and token kept; defaults only for missing keys
     env.pop("MACHBASE_USER", None)
     env.pop("MACHBASE_PASSWORD", None)
     env.setdefault("MACHBASE_HOST", "localhost")
